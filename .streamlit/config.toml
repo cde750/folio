@@ -1,9 +1,7 @@
-mkdir -p .streamlit
-cat > .streamlit/config.toml << 'EOF'
 [theme]
 base = "light"
-textColor = "#1a3a32"
-backgroundColor = "#f4f5ef"
-secondaryBackgroundColor = "#ffffff"
-primaryColor = "#173c32"
-EOF
+primaryColor = "#C8102E"
+backgroundColor = "#F4F5EF"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#152824"
+font = "sans serif"

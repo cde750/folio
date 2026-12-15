@@ -12,10 +12,10 @@ REQUIRED_COLUMNS = ["Ticker", "Quantite", "Enveloppe"]
 OPTIONAL_COLUMNS = ["Secteur", "Pays", "Indice", "Levier", "Devise_eco", "Nom", "Devise", "Type"]
 # Palette métier modifiable : ces couleurs sont réutilisées partout où l’enveloppe est représentée.
 ENVELOPE_COLORS = {
-    "PEA": "#FF008C",
+    "PEA": "#F45AAE",
     "CTO": "#000000",
-    "Assurance-vie": "#88C648",
-    "PEE": "#001C4B",
+    "Assurance-vie": "#9DCD70",
+    "PEE": "#344B70",
     "Liquidités": "#B8A46A",
     "Autre": "#8A948D",
 }

@@ -29,7 +29,7 @@ def normalize_envelope(value):
     label = str(value or "").strip()
     key = label.casefold().replace(" ", "").replace("-", "").replace("_", "")
     aliases = {"av": "Assurance-vie", "assurancevie": "Assurance-vie", "assurance-vie": "Assurance-vie",
-               "pea": "PEA", "cto": "CTO", "per": "PER", "liquidites": "Liquidités", "liquidités": "Liquidités"}
+               "pea": "PEA", "cto": "CTO", "pee": "PEE", "liquidites": "Liquidités", "liquidités": "Liquidités"}
     return aliases.get(key, label or "Autre")
 
 

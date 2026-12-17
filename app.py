@@ -80,6 +80,7 @@ ETF_MAP = {
     "MSE.PA": {"name":"ETF Euro Stoxx 50", "index":"Europe", "country":"Europe", "currency":"EUR", "leverage":1.0, "sector":"ETF Europe"},
     "CSX5.AS": {"name":"ETF Euro Stoxx 50", "index":"Europe", "country":"Europe", "currency":"EUR", "leverage":1.0, "sector":"ETF Europe"},
     "0P00008W4T.F": {"name":"Amundi Label Actions Solidaire ESR", "index":"Fonds actions solidaire ESR", "country":"Europe", "currency":"EUR", "leverage":1.0, "sector":"Fonds (PER)"},
+    "EQQQ.PA": {"name":"Invesco EQQQ Nasdaq-100 UCITS ETF", "index":"Nasdaq-100", "country":"USA", "currency":"EUR", "leverage":1.0, "sector":"ETF Nasdaq-100"},
 }
 YAHOO_SECTOR_FR = {
     "Technology": "Technologie", "Healthcare": "Santé", "Financial Services": "Services financiers",
@@ -207,7 +208,10 @@ def top_n_categories(frame, category, value, limit=40, secondary=None):
     group=[category]+([secondary] if secondary else [])
     work[value]=pd.to_numeric(work[value], errors="coerce").fillna(0)
     work=work.groupby(group,as_index=False,dropna=False)[value].sum()
-    totals=work.groupby(category,as_index=False,dropna=False)[value].sum().sort_values(value,ascending=False,kind="stable")
+    totals=work.groupby(category,as_index=False,dropna=False)[value].sum()
+    totals=totals[pd.to_numeric(totals[value],errors="coerce").fillna(0)>=0.5].sort_values(value,ascending=False,kind="stable")
+    work=work[work[category].isin(totals[category])]
+    if work.empty: return work
     limit=max(0,int(limit))
     keep=[x for x in totals[category].tolist() if str(x).strip().casefold()!="autres"][:limit]
     keep_set=set(keep)
@@ -227,7 +231,7 @@ def _map_entry(ticker):
         quote_currency="GBP" if ticker.endswith(".L") else ("EUR" if ticker.endswith((".PA",".AS",".DE",".F")) else None)
     return {**entry, **({"quote_currency":quote_currency} if quote_currency else {})}
 
-TICKER_INDEX = {"SP5.PA":"S&P 500", "PE500.PA":"S&P 500", "ESE.PA":"S&P 500", "LQQ.PA":"Nasdaq-100", "UST.PA":"Nasdaq-100", "PUST.PA":"Nasdaq-100", "CL2.PA":"Nasdaq-100", "WLD.PA":"MSCI World", "CW8.PA":"MSCI World", "EWLD.PA":"MSCI World", "WPEA.PA":"MSCI World", "DCAM.PA":"MSCI World", "MSE.PA":"EURO STOXX 50", "MGT.PA":"Dow Jones Global Titans 50", "ETZ.PA":"STOXX Europe 600", "CSX5.AS":"EURO STOXX 50", "CV9.PA":"MSCI Europe Value", "LEM.PA":"MSCI Emerging Markets", "PAEEM.PA":"MSCI Emerging Markets", "IUMO.L":"MSCI USA Momentum Factor", "0P00008W4T.F":"Fonds actions solidaire ESR"}
+TICKER_INDEX = {"SP5.PA":"S&P 500", "PE500.PA":"S&P 500", "ESE.PA":"S&P 500", "LQQ.PA":"Nasdaq-100", "UST.PA":"Nasdaq-100", "PUST.PA":"Nasdaq-100", "CL2.PA":"Nasdaq-100", "WLD.PA":"MSCI World", "CW8.PA":"MSCI World", "EWLD.PA":"MSCI World", "WPEA.PA":"MSCI World", "DCAM.PA":"MSCI World", "MSE.PA":"EURO STOXX 50", "MGT.PA":"Dow Jones Global Titans 50", "ETZ.PA":"STOXX Europe 600", "CSX5.AS":"EURO STOXX 50", "CV9.PA":"MSCI Europe Value", "LEM.PA":"MSCI Emerging Markets", "PAEEM.PA":"MSCI Emerging Markets", "IUMO.L":"MSCI USA Momentum Factor", "0P00008W4T.F":"Fonds actions solidaire ESR", "EQQQ.PA":"Nasdaq-100"}
 
 SECTOR_ALIASES = {"Consommation de luxe":"Consommation cyclique", "Consommation":"Consommation cyclique", "Consommation de base":"Consommation défensive", "Communication":"Services de communication", "Matériaux":"Matériaux de base"}
 
@@ -328,37 +332,72 @@ def _is_fund_type(ticker, quote_type="", known_funds=None):
     if qtype in {"ETF", "MUTUALFUND", "MUTUAL FUND", "FUND", "CLOSEDEND FUND"}: return True
     return _normalize_ticker(ticker) in (known_funds if known_funds is not None else set(map(_normalize_ticker, ETF_MAP)))
 
+def _hex_rgb(color):
+    return tuple(int(color[i:i+2], 16) / 255 for i in (1, 3, 5))
+
+def _contrast_text(color):
+    r, g, b = _hex_rgb(color)
+    luminance = 0.2126*r + 0.7152*g + 0.0722*b
+    return "#17211C" if luminance > 0.52 else "#FFFFFF"
+
 def _treemap_nodes(frame, envelope_colors):
-    """Construct explicit Plotly node ids and stable, distinct holding colors."""
-    roots=[]; labels=[]; parents=[]; values=[]; ids=[]; colors=[]; custom=[]
+    """Explicit parent/child ids, exact parent sums, and holding shades within envelope hue."""
+    roots=[]; child_labels=[]; child_parents=[]; child_values=[]; child_ids=[]; child_colors=[]; child_custom=[]
     total=float(pd.to_numeric(frame.get("Valeur EUR",pd.Series(dtype=float)),errors="coerce").fillna(0).clip(lower=0).sum())
     for env, group in frame.groupby("Enveloppe",sort=False):
+        group=group[pd.to_numeric(group["Valeur EUR"],errors="coerce").fillna(0)>=0.5]
         group=group.groupby("_Tuile",as_index=False)["Valeur EUR"].sum()
-        group=group[pd.to_numeric(group["Valeur EUR"],errors="coerce").fillna(0)>0].sort_values("Valeur EUR",ascending=False,kind="stable")
+        group["Valeur EUR"]=pd.to_numeric(group["Valeur EUR"],errors="coerce").fillna(0).clip(lower=0)
+        group=group[group["Valeur EUR"]>=0.5].sort_values("Valeur EUR",ascending=False,kind="stable").reset_index(drop=True)
         if group.empty: continue
-        env=str(env); parent_id=f"env::{env}"; parent_value=float(group["Valeur EUR"].sum())
+        env=str(env); parent_id=f"env::{env}"
         base=envelope_colors.get(env,envelope_colors.get("Autre","#8A948D"))
+        hue, base_light, sat=colorsys.rgb_to_hls(*_hex_rgb(base))
+        count=len(group); parent_value=float(group["Valeur EUR"].sum())
+        values=group["Valeur EUR"].astype(float).tolist()
+        # Ensure branchvalues='total' reconciles exactly even after floating-point summation.
+        values[-1]=parent_value-sum(values[:-1])
         roots.append((parent_id,env,parent_value,base))
         for i, (_, row) in enumerate(group.iterrows()):
-            label=str(row["_Tuile"]); value=float(row["Valeur EUR"])
-            hue, sat, light=colorsys.rgb_to_hls(*(int(base[j:j+2],16)/255 for j in (1,3,5)))
-            # Small hue offsets keep large-envelope holdings visually distinct as well as lighter.
-            hue=(hue + .055*i) % 1.0
-            light=min(.88, max(.30, light + .18 + .46*(i/max(1,len(group)-1))))
-            rgb=colorsys.hls_to_rgb(hue,sat,light); shade="#{:02X}{:02X}{:02X}".format(*(round(x*255) for x in rgb))
-            while shade in colors:
-                hue=(hue + .017) % 1.0
-                rgb=colorsys.hls_to_rgb(hue,sat,light); shade="#{:02X}{:02X}{:02X}".format(*(round(x*255) for x in rgb))
-            labels.append(label); parents.append(parent_id); values.append(value)
-            ids.append(f"{parent_id}::holding::{label}"); colors.append(shade); custom.append(value/total if total else 0)
-    root_count=len(roots)
-    ids=[x[0] for x in roots]+ids
-    labels=[x[1] for x in roots]+labels
-    parents=[""]*root_count+parents
-    values=[x[2] for x in roots]+values
-    colors=[x[3] for x in roots]+colors
-    custom=[(x[2]/total if total else 0) for x in roots]+custom
-    return {"ids":ids,"labels":labels,"parents":parents,"values":values,"colors":colors,"weights":custom}
+            label=str(row["_Tuile"]); value=values[i]
+            rank=i/max(1,count-1)
+            light=min(.91,max(.66,base_light + .28 + .16*rank))
+            rgb=colorsys.hls_to_rgb(hue,sat,light)
+            shade="#{:02X}{:02X}{:02X}".format(*(round(x*255) for x in rgb))
+            child_labels.append(label); child_parents.append(parent_id); child_values.append(value)
+            child_ids.append(f"{parent_id}::holding::{label}"); child_colors.append(shade); child_custom.append(value/total if total else 0)
+    ids=[x[0] for x in roots]+child_ids
+    labels=[x[1] for x in roots]+child_labels
+    parents=[""]*len(roots)+child_parents
+    values=[x[2] for x in roots]+child_values
+    colors=[x[3] for x in roots]+child_colors
+    custom=[(x[2]/total if total else 0) for x in roots]+child_custom
+    text_colors=[_contrast_text(x) for x in colors]
+    return {"ids":ids,"labels":labels,"parents":parents,"values":values,"colors":colors,"text_colors":text_colors,"weights":custom}
+
+def group_small_slices(frame, category, value, threshold=.02, max_categories=6, other_label="Autres devises"):
+    """Group sub-threshold categories and cap pie slices, preserving their summed value."""
+    if frame.empty: return frame.copy()
+    data=frame[[category,value]].copy()
+    data[value]=pd.to_numeric(data[value],errors="coerce").fillna(0).clip(lower=0)
+    data=data[data[value]>0].groupby(category,as_index=False,dropna=False)[value].sum()
+    if data.empty: return data
+    total=float(data[value].sum())
+    data[category]=data[category].fillna("").astype(str)
+    other_mask=data[category].str.casefold().isin({"autres devises","autres","other","others"})
+    small=(data[value]/total < threshold) | other_mask
+    retained=data.loc[~small].sort_values(value,ascending=False,kind="stable")
+    # Reserve one slice for the aggregate when grouping is needed; max_categories is a hard cap.
+    if len(retained)+int(small.any())>max_categories:
+        keep_n=max_categories-1
+        excess=retained.iloc[keep_n:]
+        small_values=float(data.loc[small,value].sum())+float(excess[value].sum())
+        retained=retained.iloc[:keep_n]
+    else:
+        small_values=float(data.loc[small,value].sum())
+    rows=retained.to_dict("records")
+    if small_values>0: rows.append({category:other_label,value:small_values})
+    return pd.DataFrame(rows,columns=[category,value]).sort_values(value,ascending=False,kind="stable").reset_index(drop=True)
 
 def sector_lookthrough(securities, decompose=True, custom_table=None, reference=None):
     if securities.empty: return pd.DataFrame(columns=["Ticker","Enveloppe","Secteur","Valeur EUR"])
@@ -750,7 +789,7 @@ def main():
     if dark_theme:
         theme = {"bg":"#101916", "panel":"#19231f", "ink":"#eef3ec", "muted":"#a5b2a8", "line":"#34443a", "grid":"#34443a", "accent":"#d7f277", "sidebar":"#101916", "sidebar_text":"#edf2e9", "alert":"#342b18", "alertline":"#806b37", "alertink":"#f4dfa1"}
         plot_template="plotly_dark"
-        env_colors={"PEA":"#4786c5", "Assurance-vie":"#64b77c", "CTO":"#e5ad4e", "PER":"#aeb8c4", "Liquidités":"#ead9ad", "Autre":"#91a59a"}
+        env_colors=ENVELOPE_COLORS
         sector_scale=["#456a54", "#d7f277"]
     else:
         theme = {"bg":"#f4f5ef", "panel":"#ffffff", "ink":"#152824", "muted":"#65736d", "line":"#dfe5dc", "grid":"#dfe5dc", "accent":"#173c32", "sidebar":"#e7ece5", "sidebar_text":"#172923", "alert":"#fff4d8", "alertline":"#efcf7b", "alertink":"#624c1e"}
@@ -863,8 +902,13 @@ def main():
                 agg=zone_rows.groupby(field,as_index=False)["Valeur EUR"].sum()
             else:
                 agg=view.groupby(field,as_index=False)["Valeur EUR"].sum()
-            agg=agg[pd.to_numeric(agg["Valeur EUR"],errors="coerce").fillna(0)>0]
-            
+            agg=agg[pd.to_numeric(agg["Valeur EUR"],errors="coerce").fillna(0)>=.5]
+            if field == "Devise éco":
+                agg=group_small_slices(agg,field,"Valeur EUR",threshold=.02,max_categories=6,other_label="Autres devises")
+            elif field == "Zone" and len(agg)>7:
+                agg=group_small_slices(agg,field,"Valeur EUR",threshold=.02,max_categories=7,other_label="Autres")
+            agg=agg[pd.to_numeric(agg["Valeur EUR"],errors="coerce").fillna(0)>=.5]
+
             color_map = {v: ENVELOPE_COLORS_ACTIVE.get(v, ENVELOPE_COLORS_ACTIVE["Autre"]) for v in agg[field].astype(str).unique()} if field == "Enveloppe" else {}
             fig=px.pie(agg,names=field,values="Valeur EUR",hole=.66,color=field if field == "Enveloppe" else None,color_discrete_map=color_map,color_discrete_sequence=palette)
             fig.update_traces(textposition="inside",textinfo="percent",insidetextorientation="horizontal",textfont_size=10,hovertemplate="%{label}<br>%{value:,.0f} €<extra></extra>")
@@ -908,7 +952,7 @@ def main():
             treemap=tree_rows.groupby(["Enveloppe","_Tuile"],as_index=False)["Valeur EUR"].sum()
         denominator=float(treemap["Valeur EUR"].sum())
         nodes=_treemap_nodes(treemap,ENVELOPE_COLORS_ACTIVE)
-        fig=go.Figure(go.Treemap(ids=nodes["ids"],labels=nodes["labels"],parents=nodes["parents"],values=nodes["values"],branchvalues="total",marker=dict(colors=nodes["colors"],line=dict(color=theme["bg"],width=2)),customdata=[[w] for w in nodes["weights"]],textinfo="label",textfont=dict(size=12),hovertemplate="%{label}<br>Valeur : %{value:,.0f} €<br>Poids : %{customdata[0]:.1%}<extra></extra>"))
+        fig=go.Figure(go.Treemap(ids=nodes["ids"],labels=nodes["labels"],parents=nodes["parents"],values=nodes["values"],branchvalues="total",marker=dict(colors=nodes["colors"],line=dict(color=theme["bg"],width=2)),customdata=[[w] for w in nodes["weights"]],textinfo="label",textfont=dict(size=12,color=nodes["text_colors"]),hovertemplate="%{label}<br>Valeur : %{value:,.0f} €<br>Poids : %{customdata[0]:.1%}<extra></extra>"))
         fig.update_layout(title=treemap_mode,separators=", ",margin=dict(t=45,b=8,l=5,r=5),paper_bgcolor="rgba(0,0,0,0)",font_family="Manrope",coloraxis_showscale=False); c1.plotly_chart(fig,use_container_width=True)
         by_ticker=view[~view.Ticker.map(is_cash_ticker)].groupby(["Ticker","Enveloppe"],as_index=False)["Valeur EUR"].sum()
         by_ticker=top_n_categories(by_ticker,"Ticker","Valeur EUR",limit=top_n,secondary="Enveloppe")
@@ -917,13 +961,18 @@ def main():
         fig.update_traces(marker_line_width=0,marker_line_color="rgba(0,0,0,0)",text=None)
         fig=style_bar(fig,len(ticker_order),True); fig.update_layout(title=f"Titres · Top {top_n} + Autres",xaxis_title="Valeur de marché (€)",yaxis_title="",yaxis=dict(categoryorder="array",categoryarray=ticker_order,autorange="reversed"),legend=dict(title_text="",font=dict(size=10))); c2.plotly_chart(fig,use_container_width=True)
         sect_totals=sector_rows.groupby("Secteur",as_index=False)["Valeur EUR"].sum()
-        sect_totals=sect_totals[pd.to_numeric(sect_totals["Valeur EUR"],errors="coerce").fillna(0)>0].sort_values("Valeur EUR",ascending=False,kind="stable")
+        sect_totals=sect_totals[pd.to_numeric(sect_totals["Valeur EUR"],errors="coerce").fillna(0)>=0.5].sort_values("Valeur EUR",ascending=False,kind="stable")
         sect=top_n_categories(sect_totals,"Secteur","Valeur EUR",limit=top_n)
         sect=sect.sort_values("Valeur EUR",ascending=False,kind="stable")
         sect_order=sect["Secteur"].astype(str).tolist()
         fig=px.bar(sect,x="Valeur EUR",y="Secteur",orientation="h",color="Valeur EUR",color_continuous_scale=sector_scale,category_orders={"Secteur":sect_order})
         fig=style_bar(fig,len(sect_order),True); fig.update_layout(title=f"Secteurs · Top {top_n} + Autres",showlegend=False,xaxis_title="Valeur (€)",yaxis_title="",yaxis=dict(categoryorder="array",categoryarray=sect_order,autorange="reversed")); st.plotly_chart(fig,use_container_width=True)
         sector_total=float(sect_totals["Valeur EUR"].sum())
+        fallback_sector=sector_rows[sector_rows["Secteur"].isin(["Non décomposé","Non classé"])].groupby("Secteur").agg(**{"Valeur EUR":("Valeur EUR","sum"),"Tickers":("Ticker",lambda x:", ".join(sorted(set(map(str,x)))))}).reset_index()
+        fallback_sector=fallback_sector[fallback_sector["Valeur EUR"]>=0.5]
+        if not fallback_sector.empty:
+            with st.expander("Détail des secteurs sans ventilation",expanded=False):
+                for _, row in fallback_sector.iterrows(): st.write(f"**{row['Secteur']}** · {format_eur(row['Valeur EUR'],2)} · {row['Tickers']}")
         st.caption(f"Ventilation secteur : {format_eur(sector_total,2)} (investi hors liquidités : {format_eur(stats['invested'],2)}). Priorité : Repartition_secteurs par ligne, puis referentiel_etf.xlsx, puis Non décomposé. L’ancien onglet Secteurs_ETF est lu de façon compatible.")
         index_source=view[~view.Ticker.map(is_cash_ticker) & view["Indice"].ne("Actions individuelles") & view["Indice"].ne("Liquidités")]
         index=index_source.groupby("Indice",as_index=False).agg(**{"Exposition brute EUR":("Valeur EUR","sum"),"Exposition ajustée EUR":("Exposition économique EUR","sum")})
@@ -957,9 +1006,9 @@ def main():
                 invalid=totals[(totals-100).abs()>1.0]
                 if not invalid.empty: st.warning(f"Poids {sheet_name} non totalisés à ~100 % pour : {', '.join(invalid.index.tolist())}. Les valeurs sont normalisées par ticker.")
         geo=geo_rows.groupby(["Pays affiché","Zone"],as_index=False)["Valeur EUR"].sum(); a,b=st.columns([1.2,1])
-        zone_totals=geo_rows.groupby("Zone",as_index=False)["Valeur EUR"].sum(); zone_totals=zone_totals[zone_totals["Valeur EUR"]>0]
+        zone_totals=geo_rows.groupby("Zone",as_index=False)["Valeur EUR"].sum(); zone_totals=zone_totals[zone_totals["Valeur EUR"]>=0.5]
         zones=top_n_categories(zone_totals,"Zone","Valeur EUR",limit=top_n); fig=px.bar(zones,x="Valeur EUR",y="Zone",orientation="h",color="Valeur EUR",color_continuous_scale=sector_scale); fig=style_bar(fig,len(zones),True); fig.update_layout(title=f"Zones · Top {top_n} + Autres",yaxis=dict(categoryorder="array",categoryarray=list(zones["Zone"].cat.categories),autorange="reversed")); a.plotly_chart(fig,use_container_width=True)
-        countries=geo_rows.groupby("Pays affiché",as_index=False)["Valeur EUR"].sum(); countries=countries[countries["Valeur EUR"]>0].sort_values("Valeur EUR",ascending=False,kind="stable")
+        countries=geo_rows.groupby("Pays affiché",as_index=False)["Valeur EUR"].sum(); countries=countries[countries["Valeur EUR"]>=0.5].sort_values("Valeur EUR",ascending=False,kind="stable")
         countries=top_n_categories(countries,"Pays affiché","Valeur EUR",limit=top_n); fig=px.bar(countries,x="Valeur EUR",y="Pays affiché",orientation="h",color="Valeur EUR",color_continuous_scale=sector_scale); fig=style_bar(fig,len(countries),True); fig.update_layout(title=f"Pays · Top {top_n} + Autres",yaxis=dict(categoryorder="array",categoryarray=list(countries["Pays affiché"].cat.categories),autorange="reversed")); b.plotly_chart(fig,use_container_width=True)
         geo_s=geo_rows.merge(sector_rows,on=["Ticker","Enveloppe"],how="left",suffixes=("_geo","_sec"))
         # Combined country/sector exposure using independent look-through weights.

@@ -4,6 +4,8 @@ from datetime import date, datetime
 from pathlib import Path
 import math
 import time
+import colorsys
+import re
 import warnings
 
 import pandas as pd
@@ -77,7 +79,7 @@ ETF_MAP = {
     "WLD.PA": {"name":"ETF MSCI World", "index":"Monde", "country":"Monde", "currency":"USD", "leverage":1.0, "sector":"ETF Monde"},
     "MSE.PA": {"name":"ETF Euro Stoxx 50", "index":"Europe", "country":"Europe", "currency":"EUR", "leverage":1.0, "sector":"ETF Europe"},
     "CSX5.AS": {"name":"ETF Euro Stoxx 50", "index":"Europe", "country":"Europe", "currency":"EUR", "leverage":1.0, "sector":"ETF Europe"},
-    "0P00008W4T.F": {"name":"Fonds diversifié (PER)", "index":"Monde", "country":"Monde", "currency":"EUR", "leverage":1.0, "sector":"Fonds (PER)"},
+    "0P00008W4T.F": {"name":"Amundi Label Actions Solidaire ESR", "index":"Fonds actions solidaire ESR", "country":"Europe", "currency":"EUR", "leverage":1.0, "sector":"Fonds (PER)"},
 }
 YAHOO_SECTOR_FR = {
     "Technology": "Technologie", "Healthcare": "Santé", "Financial Services": "Services financiers",
@@ -112,6 +114,8 @@ def _zone_for(country, ticker, index=""):
     geo = COUNTRY_MAP.get(str(country or ""))
     if geo and geo[1] != "Non renseigné":
         return geo[1]
+    if str(country or "").strip().casefold() in {"autres", "others"}:
+        return "Autres"
     if mapped:
         mapped_country = mapped.get("country", "")
         if mapped_country in {"Monde", "Europe", "Émergents"}:
@@ -176,7 +180,7 @@ def read_portfolio(file_or_path) -> pd.DataFrame:
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing: raise ValueError("Colonnes obligatoires absentes : " + ", ".join(missing))
     df = df.dropna(subset=["Ticker", "Enveloppe"]).copy()
-    df["Ticker"] = df["Ticker"].astype(str).str.strip().str.upper()
+    df["Ticker"] = df["Ticker"].map(_normalize_ticker)
     df["Enveloppe"] = df["Enveloppe"].map(normalize_envelope)
     df["Quantite"] = pd.to_numeric(df["Quantite"], errors="coerce")
     df = df.dropna(subset=["Quantite"]); df = df[(df.Ticker != "") & (df.Quantite > 0)].copy()
@@ -216,7 +220,7 @@ def top_n_categories(frame, category, value, limit=40, secondary=None):
 
 
 def _map_entry(ticker):
-    ticker=str(ticker).upper()
+    ticker=_normalize_ticker(ticker)
     entry=ETF_MAP.get(ticker,{})
     quote_currency=entry.get("quote_currency")
     if not quote_currency:
@@ -259,13 +263,34 @@ def _custom_sector_table(raw):
         if total: result[idx] = {k: v / total * 100 for k, v in weights.items()}
     return result
 
+def _normalize_ticker(value):
+    """Canonical Yahoo symbol: trim/case-fold whitespace without dropping market suffixes."""
+    return re.sub(r"\s+", "", str(value or "")).upper()
+
+
+def _canonical_columns(frame):
+    data=frame.copy()
+    data.columns=[str(c).strip() for c in data.columns]
+    aliases={str(c).casefold().replace("_", " ").strip():c for c in data.columns}
+    rename={}
+    for canonical, candidates in {
+        "Ticker":("ticker", "symbole", "symbol"),
+        "Poids %":("poids %", "poids", "weight %", "weight", "allocation %"),
+        "Secteur":("secteur", "sector"),
+        "Zone or Pays":("zone or pays", "zone", "pays", "country", "geography"),
+    }.items():
+        found=next((aliases[x] for x in candidates if x in aliases),None)
+        if found is not None: rename[found]=canonical
+    return data.rename(columns=rename)
+
+
 def _weight_table(raw, dimension, key_col):
     if raw is None or getattr(raw, "empty", True): return {}
-    data=raw.copy(); data.columns=[str(c).strip() for c in data.columns]
+    data=_canonical_columns(raw)
     if not {"Ticker", key_col, "Poids %"}.issubset(data.columns): return {}
     out={}
     for _,r in data.iterrows():
-        ticker=str(r.get("Ticker", "")).strip().upper(); label=str(r.get(key_col, "")).strip()
+        ticker=_normalize_ticker(r.get("Ticker", "")); label=str(r.get(key_col, "")).strip()
         try: w=float(str(r.get("Poids %",0)).replace("%","").replace(",","."))
         except Exception: continue
         if ticker and label and w>0: out.setdefault(ticker,{})[label]=out.setdefault(ticker,{}).get(label,0)+w
@@ -279,7 +304,7 @@ def _reference_etf_tables(raw):
     try:
         sheets=pd.read_excel(raw,sheet_name=None) if not isinstance(raw,dict) else raw
     except Exception: return {},{},pd.DataFrame()
-    def get(name): return next((v for k,v in sheets.items() if str(k).casefold()==name.casefold()),pd.DataFrame())
+    def get(name): return next((v for k,v in sheets.items() if str(k).strip().casefold()==name.casefold()),pd.DataFrame())
     sectors=_weight_table(get("Secteurs"),"sector","Secteur")
     geos=_weight_table(get("Geographie"),"geo","Zone or Pays")
     if not sectors and not get("Secteurs_ETF").empty:
@@ -290,7 +315,50 @@ def _reference_etf_tables(raw):
                 idx=str(r.Indice).strip(); ticker=next((t for t,i in TICKER_INDEX.items() if i==idx),"")
                 if ticker: mapped.setdefault(ticker,[]).append({"Ticker":ticker,"Secteur":r.Secteur,"Poids %":r.Poids})
             for t,rows in mapped.items(): sectors[t]=_weight_table(pd.DataFrame(rows),"sector","Secteur").get(t,{})
-    return sectors,geos,get("ETF")
+    return sectors,geos,_canonical_columns(get("ETF"))
+
+def _known_fund_tickers(reference=None):
+    _,_,meta=_reference_etf_tables(reference)
+    from_reference=set(meta["Ticker"].dropna().map(_normalize_ticker)) if "Ticker" in meta.columns else set()
+    return set(map(_normalize_ticker, ETF_MAP)) | from_reference
+
+def _is_fund_type(ticker, quote_type="", known_funds=None):
+    qtype=str(quote_type or "").strip().upper()
+    if qtype in {"EQUITY", "STOCK"}: return False
+    if qtype in {"ETF", "MUTUALFUND", "MUTUAL FUND", "FUND", "CLOSEDEND FUND"}: return True
+    return _normalize_ticker(ticker) in (known_funds if known_funds is not None else set(map(_normalize_ticker, ETF_MAP)))
+
+def _treemap_nodes(frame, envelope_colors):
+    """Construct explicit Plotly node ids and stable, distinct holding colors."""
+    roots=[]; labels=[]; parents=[]; values=[]; ids=[]; colors=[]; custom=[]
+    total=float(pd.to_numeric(frame.get("Valeur EUR",pd.Series(dtype=float)),errors="coerce").fillna(0).clip(lower=0).sum())
+    for env, group in frame.groupby("Enveloppe",sort=False):
+        group=group.groupby("_Tuile",as_index=False)["Valeur EUR"].sum()
+        group=group[pd.to_numeric(group["Valeur EUR"],errors="coerce").fillna(0)>0].sort_values("Valeur EUR",ascending=False,kind="stable")
+        if group.empty: continue
+        env=str(env); parent_id=f"env::{env}"; parent_value=float(group["Valeur EUR"].sum())
+        base=envelope_colors.get(env,envelope_colors.get("Autre","#8A948D"))
+        roots.append((parent_id,env,parent_value,base))
+        for i, (_, row) in enumerate(group.iterrows()):
+            label=str(row["_Tuile"]); value=float(row["Valeur EUR"])
+            hue, sat, light=colorsys.rgb_to_hls(*(int(base[j:j+2],16)/255 for j in (1,3,5)))
+            # Small hue offsets keep large-envelope holdings visually distinct as well as lighter.
+            hue=(hue + .055*i) % 1.0
+            light=min(.88, max(.30, light + .18 + .46*(i/max(1,len(group)-1))))
+            rgb=colorsys.hls_to_rgb(hue,sat,light); shade="#{:02X}{:02X}{:02X}".format(*(round(x*255) for x in rgb))
+            while shade in colors:
+                hue=(hue + .017) % 1.0
+                rgb=colorsys.hls_to_rgb(hue,sat,light); shade="#{:02X}{:02X}{:02X}".format(*(round(x*255) for x in rgb))
+            labels.append(label); parents.append(parent_id); values.append(value)
+            ids.append(f"{parent_id}::holding::{label}"); colors.append(shade); custom.append(value/total if total else 0)
+    root_count=len(roots)
+    ids=[x[0] for x in roots]+ids
+    labels=[x[1] for x in roots]+labels
+    parents=[""]*root_count+parents
+    values=[x[2] for x in roots]+values
+    colors=[x[3] for x in roots]+colors
+    custom=[(x[2]/total if total else 0) for x in roots]+custom
+    return {"ids":ids,"labels":labels,"parents":parents,"values":values,"colors":colors,"weights":custom}
 
 def sector_lookthrough(securities, decompose=True, custom_table=None, reference=None):
     if securities.empty: return pd.DataFrame(columns=["Ticker","Enveloppe","Secteur","Valeur EUR"])
@@ -302,7 +370,7 @@ def sector_lookthrough(securities, decompose=True, custom_table=None, reference=
         weights=override or sec_ref.get(ticker,{})
         if not weights and raw_index: weights=custom.get(raw_index,{})
         if not weights and index: weights=custom.get(index,{})
-        is_fund=str(row.get("Type","")).upper() in {"ETF","MUTUALFUND"} or bool(raw_index and raw_index!="Actions individuelles")
+        is_fund=str(row.get("Type","")).strip().upper() in {"ETF","MUTUALFUND","MUTUAL FUND","FUND"}
         if decompose and weights:
             for sector,pct in weights.items(): rows.append({**base,"Secteur":SECTOR_ALIASES.get(_sector_fr(sector),_sector_fr(sector)),"Valeur EUR":value*pct/100})
         else:
@@ -344,12 +412,17 @@ COUNTRY_CURRENCY = {
     "saudi arabia":"SAR", "arabie saoudite":"SAR", "new zealand":"NZD", "nouvelle-zélande":"NZD", "poland":"PLN", "pologne":"PLN", "czech republic":"CZK", "tchéquie":"CZK", "hungary":"HUF", "hongrie":"HUF", "turkey":"TRY", "turquie":"TRY",
     "brazil":"BRL", "brésil":"BRL", "mexico":"MXN", "mexique":"MXN", "south africa":"ZAR", "afrique du sud":"ZAR", "singapore":"SGD", "singapour":"SGD",
     "europe":"EUR", "european union":"EUR", "eurozone":"EUR", "euro area":"EUR", "france":"EUR", "germany":"EUR", "allemagne":"EUR", "netherlands":"EUR", "pays-bas":"EUR", "italy":"EUR", "italie":"EUR", "spain":"EUR", "espagne":"EUR", "belgium":"EUR", "belgique":"EUR", "finland":"EUR", "finlande":"EUR", "ireland":"EUR", "irlande":"EUR", "portugal":"EUR", "austria":"EUR", "autriche":"EUR", "luxembourg":"EUR", "greece":"EUR", "grèce":"EUR", "estonia":"EUR", "eston ie":"EUR", "latvia":"EUR", "lituania":"EUR", "lithuania":"EUR", "slovakia":"EUR", "slovénie":"EUR", "slovenia":"EUR", "cyprus":"EUR", "chypre":"EUR", "malta":"EUR",
-    "emerging markets":"Émergents", "émergents":"Émergents", "emergents":"Émergents", "autres":"Émergents", "others":"Émergents", "monde":"USD", "world":"USD",
+    "emerging markets":"Émergents", "émergents":"Émergents", "emergents":"Émergents", "autres":"Autres", "others":"Autres", "monde":"USD", "world":"USD",
 }
 
 def _economic_currency(country):
     label=str(country or "Non renseigné").strip()
-    return COUNTRY_CURRENCY.get(label.casefold(), "Autres")
+    currency=COUNTRY_CURRENCY.get(label.casefold())
+    if currency == "Émergents": return "Devises émergentes"
+    if currency == "Autres": return "Autres devises"
+    if currency: return currency
+    if re.fullmatch(r"[A-Za-z]{3}",label): return label.upper()
+    return "Autres devises"
 
 
 def economic_currency_lookthrough(securities, reference=None):
@@ -362,14 +435,16 @@ def economic_currency_lookthrough(securities, reference=None):
             rows.append({"Devise éco":str(r.get("Devise", "EUR") or "EUR").strip().upper(),"Valeur EUR":value}); continue
         raw_override=r.get("Devise_eco", "")
         override="" if pd.isna(raw_override) else str(raw_override).strip()
-        if override:
-            rows.append({"Devise éco":override.upper(),"Valeur EUR":value}); continue
-        geo=geo_ref.get(ticker,{})
+        geo=geo_ref.get(_normalize_ticker(ticker),{})
+        # Fund geography look-through takes precedence over a single legacy Devise_eco entry.
         if geo:
             for place,pct in geo.items():
                 rows.append({"Devise éco":_economic_currency(place),"Valeur EUR":value*pct/100})
             continue
-        country=str(r.get("Pays", "") or "").strip()
+        if override:
+            rows.append({"Devise éco":_economic_currency(override),"Valeur EUR":value}); continue
+        raw_country=r.get("Pays", "")
+        country="" if pd.isna(raw_country) else str(raw_country).strip()
         if not country or country in {"Monde","Europe","Émergents"}:
             country=_map_entry(ticker).get("country", country)
         rows.append({"Devise éco":_economic_currency(country),"Valeur EUR":value})
@@ -452,9 +527,10 @@ def _fetch_quotes(tickers, demo=False):
             currency=str(info.get("currency") or fast.get("currency") or m.get("quote_currency") or m.get("currency") or (stock[3] if stock else "EUR")).upper()
             fx=_fx_spot(yf,currency)
             qtype=meta.get("quoteType","")
-            is_fund=bool(m) or qtype in {"ETF","MUTUALFUND"}
+            is_fund=_is_fund_type(ticker,qtype)
             if is_fund:
-                sector=m.get("sector","ETF – Diversifié"); country=m.get("country",info.get("country") or "Non renseigné")
+                sector=m.get("sector") or "ETF – Diversifié"
+                country=m.get("country") or info.get("country") or "Non renseigné"
             elif info:
                 sector=_sector_fr(info.get("sector") or (stock[1] if stock else "Non classé"))
                 country=info.get("country") or (stock[2] if stock else "Non renseigné")
@@ -462,12 +538,13 @@ def _fetch_quotes(tickers, demo=False):
                 sector,country=stock[1],stock[2]
             else: sector,country="Non classé","Non renseigné"
             name=(info.get("longName") or info.get("shortName") or m.get("name") or (stock[0] if stock else ticker))
-            rows.append({"Ticker":ticker,"Prix":float(price),"Devise":currency,"FX vers EUR":float(fx),"Nom":name,"Secteur":sector,"Pays":country,"Type":"ETF" if is_fund else (qtype or ("EQUITY" if stock else "UNKNOWN")),"Erreur":""})
+            rows.append({"Ticker":ticker,"Prix":float(price),"Devise":currency,"FX vers EUR":float(fx),"Nom":name,"Secteur":sector,"Pays":country,"Type":"ETF" if is_fund else (qtype or ("EQUITY" if stock or _ticker_zone(ticker)=="Europe" or "." not in ticker else "UNKNOWN")),"Erreur":""})
         except Exception as exc:
-            fallback_sector=m.get("sector") or (stock[1] if stock else "Non classé")
-            fallback_country=m.get("country") or (stock[2] if stock else "Non renseigné")
+            is_fund=_is_fund_type(ticker,meta.get("quoteType",""))
+            fallback_sector=(m.get("sector") or "ETF – Diversifié") if is_fund else (stock[1] if stock else "Non classé")
+            fallback_country=(m.get("country") or "Non renseigné") if is_fund else (stock[2] if stock else "Non renseigné")
             fallback_name=m.get("name") or (stock[0] if stock else ticker)
-            rows.append({"Ticker":ticker,"Prix":None,"Devise":m.get("quote_currency",m.get("currency",stock[3] if stock else "—")),"FX vers EUR":None,"Nom":fallback_name,"Secteur":fallback_sector,"Pays":fallback_country,"Type":"ETF" if m else ("EQUITY" if stock else "UNKNOWN"),"Erreur":str(exc)[:180]})
+            rows.append({"Ticker":ticker,"Prix":None,"Devise":m.get("quote_currency",m.get("currency",stock[3] if stock else "—")),"FX vers EUR":None,"Nom":fallback_name,"Secteur":fallback_sector,"Pays":fallback_country,"Type":"ETF" if is_fund else (meta.get("quoteType") or ("EQUITY" if stock or _ticker_zone(ticker)=="Europe" or "." not in ticker else "UNKNOWN")),"Erreur":str(exc)[:180]})
     return pd.DataFrame(rows)
 
 
@@ -510,7 +587,18 @@ def aggregate_positions(portfolio: pd.DataFrame, quotes: pd.DataFrame) -> pd.Dat
         if quote_col in out:
             file_val=out[col].fillna("").astype(str).str.strip()
             quote_val=out[quote_col].fillna("").astype(str).str.strip()
-            out[col]=file_val.mask(file_val.eq(""),quote_val).replace("",default).fillna(default)
+            if col == "Type":
+                # QuoteType wins; otherwise known listings/reference resolve stale imported ETF flags.
+                chosen=quote_val.mask(quote_val.eq(""),file_val)
+                for i in out.index[quote_val.eq("")]:
+                    t=_normalize_ticker(out.at[i,"Ticker"])
+                    if t in set(map(_normalize_ticker,ETF_MAP)):
+                        chosen.at[i]="ETF"
+                    elif t in STOCK_MAP or _ticker_zone(t)=="Europe" or "." not in t:
+                        chosen.at[i]="EQUITY"
+                out[col]=chosen.replace("",default).fillna(default)
+            else:
+                out[col]=file_val.mask(file_val.eq(""),quote_val).replace("",default).fillna(default)
         else: out[col]=out[col].fillna("").replace("",default)
     out["Devise"] = out["Devise"].astype(str).str.strip().replace("", "EUR").fillna("EUR")
     for col,key,default in (("Nom","name",""),("Secteur","sector","Non classé"),("Pays","country","Non renseigné")):
@@ -522,16 +610,22 @@ def aggregate_positions(portfolio: pd.DataFrame, quotes: pd.DataFrame) -> pd.Dat
         combined=combined.mask(combined.eq(""),quote_vals.fillna("").astype(str).str.strip())
         combined=combined.mask(combined.eq(""),mapped.fillna("").astype(str).str.strip())
         out[col]=combined.replace("",pd.NA).fillna(default)
+        if col == "Secteur" and "Type_quote" in out:
+            quote_types=out["Type_quote"].fillna("").astype(str).str.strip().str.upper()
+            quote_sector=quote_vals.fillna("").astype(str).str.strip()
+            bad_equity_defaults=quote_types.isin({"EQUITY","STOCK"}) & combined.str.casefold().str.startswith(("etf ","etf –","fonds "))
+            out.loc[bad_equity_defaults,"Secteur"]=quote_sector.loc[bad_equity_defaults].replace("",default).fillna(default)
     def _economic_currency_for_row(r):
         raw_override=r.get("Devise_eco", "")
         override="" if pd.isna(raw_override) else str(raw_override).strip()
-        if override: return override.upper()
+        if override: return _economic_currency(override)
         if is_cash_ticker(r.Ticker): return str(r.get("Devise", "EUR") or "EUR").upper()
-        country=str(r.get("Pays", "") or "").strip()
+        raw_country=r.get("Pays", "")
+        country="" if pd.isna(raw_country) else str(raw_country).strip()
         if not country: country=_map_entry(r.Ticker).get("country", "")
         return _economic_currency(country)
     out["Devise éco"]=out.apply(_economic_currency_for_row,axis=1)
-    out["Indice"]=out.apply(lambda r: str((r.get("Indice") or "").strip() or _map_entry(r.Ticker).get("index") or "Actions individuelles"),axis=1)
+    out["Indice"]=out.apply(lambda r: ("" if pd.isna(r.get("Indice")) else str(r.get("Indice")).strip()) or _map_entry(r.Ticker).get("index") or "Actions individuelles",axis=1)
     out["Levier"]=out.apply(lambda r: pd.to_numeric(r.get("Levier"),errors="coerce") if str(r.get("Levier","")).strip() else _map_entry(r.Ticker).get("leverage",1.0),axis=1).astype(float)
     out["Levier"]=out["Levier"].where(out["Levier"].gt(0),1.0)
     # Cash line quantity is its face value in Devise (EUR by default), not a security price.
@@ -692,7 +786,7 @@ def main():
         if upload: portfolio=read_portfolio(upload)
         else: portfolio=read_portfolio(Path(__file__).resolve().with_name("portefeuille_modele.xlsx")); st.info("Exemple chargé. Importez votre fichier depuis la barre latérale.")
     except Exception as exc: st.error(f"Impossible de lire le portefeuille : {exc}"); st.stop()
-    etf_reference=etf_upload if etf_upload is not None else Path(__file__).resolve().with_name("referentiel_etf.xlsx")
+    etf_reference=etf_upload if etf_upload is not None else Path(__file__).resolve().parent / "referentiel_etf.xlsx"
     try:
         etf_sheets=pd.read_excel(etf_reference,sheet_name=None)
         etf_meta=next((v for k,v in etf_sheets.items() if k.casefold()=="etf"),pd.DataFrame())
@@ -730,8 +824,10 @@ def main():
     top5=float(weighted.head(5).sum()/stats["invested"]) if stats["invested"] else 0
     hhi=float(((weighted/stats["invested"])**2).sum()) if stats["invested"] else 0
     k1,k2,k3,k4,k5,k6=st.columns(6)
-    cards=[(k1,"Valeur totale · EUR",format_eur(stats["total"])),(k2,"Liquidités",f"{format_eur(stats['cash'])} · {format_pct(stats['cash']/stats['total'] if stats['total'] else 0)}"),(k3,"Exposition économique",format_eur(stats["economic_total"])),(k4,"Lignes détenues",str(stats["lines"])),(k5,"Top 5 · concentration",format_pct(top5)),(k6,"Nombre effectif · HHI",format_number(stats["effective_lines"],1))]
-    for col,label,value in cards: col.markdown(f"<div class='metric'><div class='metric-label'>{label}</div><div class='metric-value'>{value}</div></div>",unsafe_allow_html=True)
+    cards=[(k1,"Valeur totale · EUR",format_eur(stats["total"])),(k2,"Liquidités",f"{format_eur(stats['cash'])} · {format_pct(stats['cash']/stats['total'] if stats['total'] else 0)}"),(k3,"Exposition ajustée du levier",format_eur(stats["economic_total"])),(k4,"Lignes détenues",str(stats["lines"])),(k5,"Top 5 · concentration",format_pct(top5)),(k6,"Nombre effectif · HHI",format_number(stats["effective_lines"],1))]
+    for col,label,value in cards:
+        tooltip=' title="Somme de la valeur de marché multipliée par le levier de chaque ligne ; elle peut dépasser la valeur totale du portefeuille."' if label=="Exposition ajustée du levier" else ""
+        col.markdown(f"<div class='metric'><div class='metric-label'><span{tooltip}>{label} ⓘ</span></div><div class='metric-value'>{value}</div></div>",unsafe_allow_html=True)
     alerts=[]
     securities_view=view[~view.Ticker.map(is_cash_ticker)].copy()
     sec_weights=securities_view.groupby("Ticker")["Valeur EUR"].sum()/max(stats["invested"],1)
@@ -739,6 +835,13 @@ def main():
         if weight>.10: alerts.append(f"{ticker} représente {format_pct(weight)} des titres investis (repère 10 %).")
     sector_rows=sector_lookthrough(securities_view, decompose_etfs, portfolio.attrs.get("secteurs_etf"), etf_sheets)
     geo_rows=geography_lookthrough(securities_view, etf_sheets)
+    sec_ref,geo_ref,_=_reference_etf_tables(etf_sheets)
+    funds=_known_fund_tickers(etf_sheets)
+    held_funds=sorted({_normalize_ticker(r.Ticker) for r in securities_view.itertuples(index=False)
+                       if _normalize_ticker(r.Ticker) in funds or str(getattr(r,"Type","")).strip().upper() in {"ETF","MUTUALFUND","MUTUAL FUND","FUND"}})
+    missing_ref=[t for t in held_funds if t not in sec_ref or t not in geo_ref]
+    if missing_ref:
+        st.warning("Référentiel incomplet pour ces ETF/fonds détenus (secteurs ou géographie absents) : " + ", ".join(missing_ref) + ". Leurs expositions manquantes utilisent les catégories de repli.")
     sectors=sector_rows.groupby("Secteur")["Valeur EUR"].sum()/max(stats["invested"],1)
     alerts += [f"Secteur {s} : {format_pct(p)} de l’allocation (repère 25 %)." for s,p in sectors.items() if p>.25 and s not in {"Non classé","Non renseigné","ETF – Diversifié","ETF / Diversifié"}]
     curr=securities_view.groupby("Devise")["Valeur EUR"].sum()/max(stats["invested"],1)
@@ -752,7 +855,15 @@ def main():
         donut_specs=[("Enveloppe","Par enveloppe"),("Devise","Devise de cotation"),("Devise éco","Devise économique"),("Zone","Zone géographique")]
         donut_cols=st.columns(4)
         for col,(field,title) in zip(donut_cols,donut_specs):
-            agg=view.groupby(field,as_index=False)["Valeur EUR"].sum()
+            if field == "Devise éco":
+                currency_rows=economic_currency_lookthrough(view,etf_sheets)
+                agg=currency_rows.groupby(field,as_index=False)["Valeur EUR"].sum()
+            elif field == "Zone":
+                zone_rows=geography_lookthrough(view,etf_sheets)
+                agg=zone_rows.groupby(field,as_index=False)["Valeur EUR"].sum()
+            else:
+                agg=view.groupby(field,as_index=False)["Valeur EUR"].sum()
+            agg=agg[pd.to_numeric(agg["Valeur EUR"],errors="coerce").fillna(0)>0]
             
             color_map = {v: ENVELOPE_COLORS_ACTIVE.get(v, ENVELOPE_COLORS_ACTIVE["Autre"]) for v in agg[field].astype(str).unique()} if field == "Enveloppe" else {}
             fig=px.pie(agg,names=field,values="Valeur EUR",hole=.66,color=field if field == "Enveloppe" else None,color_discrete_map=color_map,color_discrete_sequence=palette)
@@ -795,9 +906,9 @@ def main():
             cash_rows=view[view.Ticker.map(is_cash_ticker)][["Enveloppe","Valeur EUR"]].copy().assign(_Tuile="Liquidités")
             tree_rows=pd.concat([tree_rows,cash_rows],ignore_index=True)
             treemap=tree_rows.groupby(["Enveloppe","_Tuile"],as_index=False)["Valeur EUR"].sum()
-        denominator=float(treemap["Valeur EUR"].sum()); treemap["Poids"]=(treemap["Valeur EUR"]/denominator) if denominator else 0
-        fig=px.treemap(treemap,path=["Enveloppe","_Tuile"],values="Valeur EUR",color="Enveloppe",color_discrete_map={x:ENVELOPE_COLORS_ACTIVE.get(x, ENVELOPE_COLORS_ACTIVE["Autre"]) for x in treemap["Enveloppe"].unique()},custom_data=["Poids"])
-        fig.update_layout(uniformtext=dict(minsize=10,mode="hide")); fig.update_traces(textinfo="label",hovertemplate="%{label}<br>Valeur : %{value:,.0f} €<br>Poids : %{customdata[0]:.1%}<extra></extra>")
+        denominator=float(treemap["Valeur EUR"].sum())
+        nodes=_treemap_nodes(treemap,ENVELOPE_COLORS_ACTIVE)
+        fig=go.Figure(go.Treemap(ids=nodes["ids"],labels=nodes["labels"],parents=nodes["parents"],values=nodes["values"],branchvalues="total",marker=dict(colors=nodes["colors"],line=dict(color=theme["bg"],width=2)),customdata=[[w] for w in nodes["weights"]],textinfo="label",textfont=dict(size=12),hovertemplate="%{label}<br>Valeur : %{value:,.0f} €<br>Poids : %{customdata[0]:.1%}<extra></extra>"))
         fig.update_layout(title=treemap_mode,separators=", ",margin=dict(t=45,b=8,l=5,r=5),paper_bgcolor="rgba(0,0,0,0)",font_family="Manrope",coloraxis_showscale=False); c1.plotly_chart(fig,use_container_width=True)
         by_ticker=view[~view.Ticker.map(is_cash_ticker)].groupby(["Ticker","Enveloppe"],as_index=False)["Valeur EUR"].sum()
         by_ticker=top_n_categories(by_ticker,"Ticker","Valeur EUR",limit=top_n,secondary="Enveloppe")
@@ -805,7 +916,8 @@ def main():
         fig=px.bar(by_ticker,x="Valeur EUR",y="Ticker",orientation="h",color="Enveloppe",color_discrete_map=bar_colors,barmode="stack",category_orders={"Ticker":ticker_order})
         fig.update_traces(marker_line_width=0,marker_line_color="rgba(0,0,0,0)",text=None)
         fig=style_bar(fig,len(ticker_order),True); fig.update_layout(title=f"Titres · Top {top_n} + Autres",xaxis_title="Valeur de marché (€)",yaxis_title="",yaxis=dict(categoryorder="array",categoryarray=ticker_order,autorange="reversed"),legend=dict(title_text="",font=dict(size=10))); c2.plotly_chart(fig,use_container_width=True)
-        sect_totals=sector_rows.groupby("Secteur",as_index=False)["Valeur EUR"].sum().sort_values("Valeur EUR",ascending=False,kind="stable")
+        sect_totals=sector_rows.groupby("Secteur",as_index=False)["Valeur EUR"].sum()
+        sect_totals=sect_totals[pd.to_numeric(sect_totals["Valeur EUR"],errors="coerce").fillna(0)>0].sort_values("Valeur EUR",ascending=False,kind="stable")
         sect=top_n_categories(sect_totals,"Secteur","Valeur EUR",limit=top_n)
         sect=sect.sort_values("Valeur EUR",ascending=False,kind="stable")
         sect_order=sect["Secteur"].astype(str).tolist()
@@ -818,12 +930,16 @@ def main():
         if index.empty:
             st.info("Aucune exposition indicielle à comparer pour cette sélection.")
         else:
-            index_totals=index.groupby("Indice")["Exposition brute EUR"].sum().sort_values(ascending=False)
+            index=index[(index["Exposition brute EUR"]>0)|(index["Exposition ajustée EUR"]>0)].copy()
+            index_totals=index.groupby("Indice")["Exposition brute EUR"].sum().sort_values(ascending=False,kind="stable")
             keep_indices=index_totals.head(top_n).index
             index["Indice"]=index["Indice"].where(index["Indice"].isin(keep_indices),"Autres")
             index=index.groupby("Indice",as_index=False).sum(numeric_only=True)
-            idf=index.melt(id_vars="Indice",var_name="Exposition",value_name="EUR"); fig=px.bar(idf,x="Indice",y="EUR",color="Exposition",barmode="group",color_discrete_sequence=["#9ab779",theme["accent"]])
-            fig=style_bar(fig,len(index)); fig.update_layout(title=f"Indices · Top {top_n} + Autres · brut / levier",yaxis_title="Valeur (€)",legend=dict(title_text="Exposition")); st.plotly_chart(fig,use_container_width=True)
+            idf=index.melt(id_vars="Indice",var_name="Exposition",value_name="EUR")
+            idf=idf[idf["EUR"]>0]
+            index_order=index.assign(_sort=index[["Exposition brute EUR","Exposition ajustée EUR"]].max(axis=1)).sort_values("_sort",ascending=True,kind="stable")["Indice"].tolist()
+            fig=px.bar(idf,x="EUR",y="Indice",color="Exposition",orientation="h",barmode="group",color_discrete_sequence=["#9ab779",theme["accent"]],category_orders={"Indice":index_order})
+            fig=style_bar(fig,len(index_order),True); fig.update_layout(title=f"Indices · Top {top_n} + Autres · brut / levier",xaxis_title="Valeur (€)",yaxis_title="",yaxis=dict(categoryorder="array",categoryarray=index_order,autorange="reversed"),legend=dict(title_text="Exposition")); st.plotly_chart(fig,use_container_width=True)
         st.caption("Le graphique compare uniquement les indices de fonds ; actions individuelles et liquidités en sont exclues.")
     with tab2:
         if etf_ref_date:
@@ -841,8 +957,9 @@ def main():
                 invalid=totals[(totals-100).abs()>1.0]
                 if not invalid.empty: st.warning(f"Poids {sheet_name} non totalisés à ~100 % pour : {', '.join(invalid.index.tolist())}. Les valeurs sont normalisées par ticker.")
         geo=geo_rows.groupby(["Pays affiché","Zone"],as_index=False)["Valeur EUR"].sum(); a,b=st.columns([1.2,1])
-        zones=top_n_categories(geo_rows,"Zone","Valeur EUR",limit=top_n); fig=px.bar(zones,x="Valeur EUR",y="Zone",orientation="h",color="Valeur EUR",color_continuous_scale=sector_scale); fig=style_bar(fig,len(zones),True); fig.update_layout(title=f"Zones · Top {top_n} + Autres",yaxis=dict(categoryorder="array",categoryarray=list(zones["Zone"].cat.categories),autorange="reversed")); a.plotly_chart(fig,use_container_width=True)
-        countries=geo_rows.groupby("Pays affiché",as_index=False)["Valeur EUR"].sum().sort_values("Valeur EUR",ascending=False)
+        zone_totals=geo_rows.groupby("Zone",as_index=False)["Valeur EUR"].sum(); zone_totals=zone_totals[zone_totals["Valeur EUR"]>0]
+        zones=top_n_categories(zone_totals,"Zone","Valeur EUR",limit=top_n); fig=px.bar(zones,x="Valeur EUR",y="Zone",orientation="h",color="Valeur EUR",color_continuous_scale=sector_scale); fig=style_bar(fig,len(zones),True); fig.update_layout(title=f"Zones · Top {top_n} + Autres",yaxis=dict(categoryorder="array",categoryarray=list(zones["Zone"].cat.categories),autorange="reversed")); a.plotly_chart(fig,use_container_width=True)
+        countries=geo_rows.groupby("Pays affiché",as_index=False)["Valeur EUR"].sum(); countries=countries[countries["Valeur EUR"]>0].sort_values("Valeur EUR",ascending=False,kind="stable")
         countries=top_n_categories(countries,"Pays affiché","Valeur EUR",limit=top_n); fig=px.bar(countries,x="Valeur EUR",y="Pays affiché",orientation="h",color="Valeur EUR",color_continuous_scale=sector_scale); fig=style_bar(fig,len(countries),True); fig.update_layout(title=f"Pays · Top {top_n} + Autres",yaxis=dict(categoryorder="array",categoryarray=list(countries["Pays affiché"].cat.categories),autorange="reversed")); b.plotly_chart(fig,use_container_width=True)
         geo_s=geo_rows.merge(sector_rows,on=["Ticker","Enveloppe"],how="left",suffixes=("_geo","_sec"))
         # Combined country/sector exposure using independent look-through weights.
